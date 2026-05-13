@@ -2,10 +2,9 @@
 Intelligent multi-criteria scoring model.
 
 Design philosophy:
-  - Walk weight is ADAPTIVE: when all other criteria score high, the penalty for
-    a long commute collapses — modeling the user's stated "I'd get a car if
-    everything else is excellent" rule. This is not a soft preference; it is
-    built into the weight calculation explicitly.
+  - Walk weight is fixed at 30%. Needing a car is a severe lifestyle downgrade
+    and must always be reflected in the score, even if other criteria are excellent.
+    Car-territory listings (>25 min) receive an additional multiplicative penalty.
   - Safety uses a MULTIPLICATIVE penalty, not an additive component. An unsafe
     neighborhood tanks the total score regardless of everything else.
   - Price is scored on an ASYMMETRIC curve (overpriced hurts more than cheap)
@@ -25,31 +24,22 @@ from src.models import Listing, FurnishedStatus
 
 def walk_score(minutes: float | None) -> float:
     """
-    Exponential decay with a floor in car territory.
-    The floor exists because beyond ~60 min the incremental pain of each
-    extra minute matters less — you've already accepted the car lifestyle.
+    Steep decay into car territory. Under 20 min is ideal; needing a car
+    is a severe lifestyle downgrade and must show clearly in the score.
     """
     if minutes is None:
         return 0.42  # Unknown: moderate uncertainty penalty
 
     if minutes <= 10:
         return 1.00
-    elif minutes <= 15:
-        # Ideal zone upper edge — small penalty
-        return 1.00 - (minutes - 10) * 0.012        # 1.00 → 0.94
-    elif minutes <= 25:
-        # Noticeable daily friction
-        return 0.94 - (minutes - 15) * 0.028        # 0.94 → 0.66
-    elif minutes <= 40:
-        # Serious commute — considering transport alternatives
-        return 0.66 - (minutes - 25) * 0.022        # 0.66 → 0.33
-    elif minutes <= 60:
-        # Car/Metrobús territory
-        return 0.33 - (minutes - 40) * 0.008        # 0.33 → 0.17
+    elif minutes <= 20:
+        return 1.00 - (minutes - 10) * 0.018        # 1.00 → 0.82
+    elif minutes <= 30:
+        return 0.82 - (minutes - 20) * 0.035        # 0.82 → 0.47
+    elif minutes <= 45:
+        return 0.47 - (minutes - 30) * 0.018        # 0.47 → 0.20
     else:
-        # Beyond 60 min: floor — doesn't get much worse because the user
-        # would already have made the car decision
-        return max(0.12, 0.17 - (minutes - 60) * 0.002)
+        return max(0.10, 0.20 - (minutes - 45) * 0.004)
 
 
 def price_score(price: float, bedrooms: int, furnished: FurnishedStatus) -> float:
@@ -169,8 +159,9 @@ def compute_composite_score(
         "style":     sty,
     }
 
-    # ── Base weights (sum to 1.0) ────────────────────────────────────────────
-    base_w = {
+    # ── Fixed weights (sum to 1.0) ───────────────────────────────────────────
+    # Walk weight is NOT adaptive: needing a car is always a severe downgrade.
+    weights = {
         "walk":         0.30,
         "neighborhood": 0.25,
         "price":        0.20,
@@ -178,31 +169,6 @@ def compute_composite_score(
         "furnished":    0.08,
         "style":        0.05,
     }
-
-    # ── Adaptive walk weight ─────────────────────────────────────────────────
-    # "Other quality" = weighted quality of everything except walk & style
-    other_q = (
-        ps  * 0.38 +
-        ns  * 0.32 +
-        bs  * 0.20 +
-        fs  * 0.10
-    )
-
-    # Walk weight starts shrinking when other_q > 0.76, halves by other_q ≈ 0.96
-    if other_q > 0.76:
-        excess    = other_q - 0.76                          # 0 … 0.24
-        reduction = min(0.55, excess * 2.29)                # 0 … 0.55
-        eff_walk  = base_w["walk"] * (1 - reduction)
-        freed     = base_w["walk"] - eff_walk
-        # Redistribute proportionally to neighborhood > price > bedrooms > furnished
-        redist_shares = {"neighborhood": 0.45, "price": 0.32, "bedrooms": 0.14, "furnished": 0.09}
-        weights = {
-            "walk":         eff_walk,
-            "style":        base_w["style"],
-            **{k: base_w[k] + freed * redist_shares[k] for k in redist_shares},
-        }
-    else:
-        weights = dict(base_w)
 
     # ── Weighted composite ───────────────────────────────────────────────────
     composite = sum(raw_scores[k] * weights[k] for k in weights)
@@ -220,6 +186,13 @@ def compute_composite_score(
         penalty *= 0.80
     elif safety < 0.68:
         penalty *= 0.91
+
+    # Car penalty — needing a car is a severe lifestyle downgrade
+    walk_min = listing.walk_minutes or 999
+    if walk_min > 45:
+        penalty *= 0.72   # Deep car territory
+    elif walk_min > 30:
+        penalty *= 0.82   # Definitely need a car
 
     # Double-miss: far from office AND significantly overpriced
     if ws < 0.33 and ps < 0.35:

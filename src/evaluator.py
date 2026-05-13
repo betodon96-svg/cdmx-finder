@@ -1,21 +1,18 @@
 """
-Claude-powered holistic evaluation.
+Local LLM evaluation via Ollama (qwen2.5:7b).
 
-The math in scorer.py handles objective, measurable criteria. Claude's job is:
-  1. Read the listing description and amenities as a human would
-  2. Score style/coolness (0-1) — architecture, finishes, building character
-  3. Catch signals the math misses: noisy street, stunning views, ugly building,
-     awkward floor plan, rooftop terrace, art deco details, etc.
-  4. Apply a final holistic adjustment (±15 points) to the objective composite
-  5. Assign a category archetype and write a punchy 2-sentence verdict
-
-Claude does NOT re-do the math. It receives the computed scores and adjusts.
+Ollama must be running locally. The evaluator sends a structured prompt and
+parses the JSON response. Falls back to objective score if parsing fails.
 """
 
 from __future__ import annotations
 import json
-import anthropic
+import re
+import httpx
 from src.models import Listing
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "qwen2.5:7b"
 
 OFFICE_ADDRESS = "Pedregal 24, Lomas de Virreyes, Miguel Hidalgo, CDMX"
 
@@ -37,40 +34,34 @@ good restaurants, character, international vibe
 - Furnished is preferred but willingness to go unfurnished rises if price reflects it
 
 YOUR JOB:
-You receive the listing text + objective numeric scores (0-100 scale per criterion).
-Read the description and amenities as a discerning human would.
-Identify things the scores can't see: building style, noise exposure, light, views, \
-awkward layout, lack of natural light, rooftop, garden, interesting architecture, \
-building quality signals, etc.
+Read the listing text and objective numeric scores. Identify things the scores can't see:
+building style, noise exposure, light, views, awkward layout, rooftop, garden, interesting
+architecture, building quality signals, etc.
 
-Respond ONLY with a JSON object — no markdown, no explanation outside the JSON.
+You MUST respond with ONLY a valid JSON object. No markdown, no explanation, no text outside the JSON.
 
-JSON schema:
+JSON schema (return exactly this structure):
 {
-  "style_score": <integer 0-100, aesthetic quality and coolness of the specific unit/building>,
-  "adjustment": <integer -15 to +15, how much to shift the objective composite score>,
-  "adjustment_reason": "<one sentence: why you are shifting up or down>",
-  "final_score": <integer 0-100: objective_composite + adjustment, clamped 0-100>,
-  "verdict": "<2 punchy sentences — be specific, be honest, name the real trade-off>",
-  "category": "<one of: best_commute | best_value | lifestyle_gem | car_worthy | hidden_gem | overpriced | skip>",
-  "tags": ["<tag>", ...],
-  "trade_offs": "<single honest sentence about the main trade-off the person will feel day-to-day>",
-  "red_flags": ["<flag>", ...],
-  "green_flags": ["<flag>", ...]
+  "style_score": <integer 0-100>,
+  "adjustment": <integer -15 to 15>,
+  "adjustment_reason": "<one sentence>",
+  "final_score": <integer 0-100>,
+  "verdict": "<2 punchy sentences>",
+  "category": "<best_commute|best_value|lifestyle_gem|car_worthy|hidden_gem|overpriced|skip>",
+  "tags": ["<tag>"],
+  "trade_offs": "<one sentence>",
+  "red_flags": ["<flag>"],
+  "green_flags": ["<flag>"]
 }
 
 Category definitions:
-  best_commute  — walking distance is outstanding; commute is the main reason to pick this
-  best_value    — exceptional price-to-quality ratio; clearly underpriced for what it offers
-  lifestyle_gem — the neighborhood experience is the main draw; commute requires a car or Metrobús
-  car_worthy    — not walkable but everything else is so good a car is an obvious trade-off
-  hidden_gem    — undervalued, off the obvious radar, genuinely interesting find
-  overpriced    — not worth the ask; price significantly exceeds what the unit/area justifies
-  skip          — significant deal-breakers; not recommended regardless of other criteria
-
-Tags should be short and useful: e.g. "rooftop terrace", "Parque Lincoln walking distance",
-"no natural light risk", "art deco building", "gym + pool", "noisy avenue", "views", etc.
-"""
+  best_commute  — walking distance is the main reason to pick this
+  best_value    — exceptional price-to-quality ratio
+  lifestyle_gem — neighborhood experience is the main draw
+  car_worthy    — not walkable but everything else justifies a car
+  hidden_gem    — undervalued, off the obvious radar
+  overpriced    — price significantly exceeds what the unit/area justifies
+  skip          — significant deal-breakers"""
 
 
 def evaluate_listing(
@@ -79,14 +70,15 @@ def evaluate_listing(
     score_breakdown: dict,
     effective_weights: dict,
     neighborhood_data: dict,
-    client: anthropic.Anthropic,
+    client=None,  # unused, kept for API compatibility
 ) -> dict:
     walk_str = f"{listing.walk_minutes:.0f} min walk" if listing.walk_minutes else "unknown (no coordinates)"
 
-    prompt = f"""LISTING TO EVALUATE:
+    prompt = f"""{_SYSTEM}
+
+LISTING TO EVALUATE:
 
 Title: {listing.title}
-URL: {listing.url}
 Price: ${listing.price:,.0f} MXN/month
 Bedrooms: {listing.bedrooms} | Bathrooms: {listing.bathrooms or "unknown"} | \
 Area: {listing.area_m2 or "unknown"} m²
@@ -99,43 +91,52 @@ Description:
 {listing.description[:2000] if listing.description else "(no description available)"}
 
 ---
-OBJECTIVE SCORES (computed by scoring model):
+OBJECTIVE SCORES:
 
   Walk to office:   {score_breakdown.get("walk", 0)*100:.0f}/100  ({walk_str}) \
-[weight in this listing: {effective_weights.get("walk", 0)*100:.0f}%]
+[weight: {effective_weights.get("walk", 0)*100:.0f}%]
   Neighborhood:     {score_breakdown.get("neighborhood", 0)*100:.0f}/100  \
 (safety {neighborhood_data.get("safety", 0)*100:.0f}, lifestyle {neighborhood_data.get("lifestyle", 0)*100:.0f}, vibe {neighborhood_data.get("vibe", 0)*100:.0f}) \
 [weight: {effective_weights.get("neighborhood", 0)*100:.0f}%]
   Price value:      {score_breakdown.get("price", 0)*100:.0f}/100  [weight: {effective_weights.get("price", 0)*100:.0f}%]
   Bedrooms:         {score_breakdown.get("bedrooms", 0)*100:.0f}/100  [weight: {effective_weights.get("bedrooms", 0)*100:.0f}%]
   Furnished:        {score_breakdown.get("furnished", 0)*100:.0f}/100  [weight: {effective_weights.get("furnished", 0)*100:.0f}%]
-  Style (yours):    TBD — this is what you score  [weight: {effective_weights.get("style", 0)*100:.0f}%]
 
-  OBJECTIVE COMPOSITE (before your adjustment): {objective_composite:.1f}/100
+  OBJECTIVE COMPOSITE: {objective_composite:.1f}/100
 
-Note: the walk weight shown ({effective_weights.get("walk", 0)*100:.0f}%) is already \
-adapted — if other criteria are outstanding, walk weight was automatically reduced \
-to model the "I'd get a car" preference.
-
-Now apply your holistic judgment and return the JSON."""
+Return ONLY the JSON object, nothing else."""
 
     try:
-        resp = client.messages.create(
-            model="claude-sonnet-4-6",
-            system=_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=700,
+        resp = httpx.post(
+            OLLAMA_URL,
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.2, "num_predict": 600},
+            },
+            timeout=60,
         )
-        raw = resp.content[0].text.strip()
-        # Strip accidental markdown fences
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        return json.loads(raw)
+        resp.raise_for_status()
+        raw = resp.json().get("response", "").strip()
 
-    except (json.JSONDecodeError, Exception):
-        # Degrade gracefully: return objective score with no Claude overlay
+        # Strip markdown fences if model adds them
+        if "```" in raw:
+            raw = re.sub(r"```(?:json)?", "", raw).strip().rstrip("`").strip()
+
+        # Extract JSON object if there's surrounding text
+        json_match = re.search(r'\{.*\}', raw, re.DOTALL)
+        if json_match:
+            raw = json_match.group()
+
+        result = json.loads(raw)
+
+        # Clamp final_score
+        obj = result.get("final_score", objective_composite)
+        result["final_score"] = max(0, min(100, float(obj)))
+        return result
+
+    except Exception:
         return {
             "style_score": 50,
             "adjustment": 0,

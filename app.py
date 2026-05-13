@@ -1,12 +1,9 @@
 """
 CDMX Apartment Finder — Streamlit app.
 
-Deploys for free on Streamlit Community Cloud.
-Requires: ANTHROPIC_API_KEY in .streamlit/secrets.toml (or env var).
+Runs locally with Ollama (qwen2.5:7b). No API key required.
 """
 
-import os
-import anthropic
 import streamlit as st
 
 from src.cache import ListingCache
@@ -49,13 +46,6 @@ st.markdown("""
 
 cache = ListingCache()
 
-
-def _anthropic_client() -> anthropic.Anthropic:
-    key = st.secrets.get("ANTHROPIC_API_KEY", "") or os.environ.get("ANTHROPIC_API_KEY", "")
-    if not key:
-        st.error("⚠️ ANTHROPIC_API_KEY not found. Add it to `.streamlit/secrets.toml`:\n\n```\nANTHROPIC_API_KEY = \"sk-ant-...\"\n```")
-        st.stop()
-    return anthropic.Anthropic(api_key=key)
 
 
 def _score_color(score: float) -> str:
@@ -104,7 +94,7 @@ def _tags_html(tags: list, cls: str = "tag-blue") -> str:
     return "".join(f'<span class="tag {cls}">{t}</span>' for t in tags)
 
 
-def _process_listing(listing: Listing, client: anthropic.Anthropic) -> Listing:
+def _process_listing(listing: Listing, client=None) -> Listing:
     listing   = enrich_listing(listing)
     nd        = get_neighborhood_data(listing.colonia, listing.delegacion)
     comp, raw, weights = compute_composite_score(listing, nd)
@@ -212,13 +202,19 @@ def render_card(listing: Listing):
             for label, val in bars
         )
         # Show effective walk weight so user can see when the adaptive rule fired
-        ew = listing.effective_weights or {}
-        walk_w = round((ew.get("walk", 0.30)) * 100)
+        wm = listing.walk_minutes
+        if wm and wm > 45:
+            walk_note = "🚗 deep car territory"
+        elif wm and wm > 30:
+            walk_note = "🚗 car needed"
+        elif wm and wm <= 20:
+            walk_note = "🚶 walkable"
+        else:
+            walk_note = ""
         note = (
             f'<div style="font-size:0.68rem;opacity:0.5;margin-top:6px">'
-            f'walk weight: {walk_w}%'
-            + (" (↓ adaptive)" if walk_w < 26 else "")
-            + "</div>"
+            f'{walk_note}'
+            f'</div>'
         )
         st.markdown(bars_html + note, unsafe_allow_html=True)
 
@@ -233,7 +229,7 @@ with st.sidebar:
 
     min_beds  = st.selectbox("Min bedrooms", [2, 3], index=0)
     max_price = st.slider("Max price (MXN/mo)", 30_000, 90_000, 65_000, 5_000,
-                          format="%,.0f MXN")
+                          format="%d MXN")
     max_pages = st.slider("Pages to scrape (≈10 listings/page)", 1, 5, 2)
 
     st.divider()
@@ -256,7 +252,7 @@ with st.sidebar:
     st.caption(
         "Office: Pedregal 24, Lomas de Virreyes  \n"
         "Budget ref: 40,000 MXN (3BR furnished)  \n"
-        "Source: Inmuebles24  \n"
+        "Source: Lamudi MX  \n"
         "Routing: OSRM (OSM, free)"
     )
 
@@ -269,13 +265,12 @@ if clear_btn:
 st.title("🏙️ CDMX Apartment Finder")
 st.markdown(
     "Scoring: **walk distance → neighborhood → price → bedrooms → furnished → style**  \n"
-    "Walk weight drops automatically when all other criteria are outstanding *(the 'I'd get a car' rule)*."
+    "Needing a car is a severe lifestyle downgrade — walk weight is fixed at 30% and car-territory listings receive an additional score penalty."
 )
 
 # ── Main flow ─────────────────────────────────────────────────────────────────
 
 if search_btn:
-    client = _anthropic_client()
     listings: list[Listing] = []
 
     # Try cache first
@@ -298,8 +293,8 @@ if search_btn:
 
         if not raw:
             st.error(
-                "No listings retrieved. Inmuebles24 may be blocking the scraper.  \n"
-                "Try refreshing — or check the scraper selector patterns in `src/scraper.py`."
+                "No listings retrieved. Check your internet connection or try again.  \n"
+                "If the issue persists, Lamudi's HTML structure may have changed — check `src/scraper.py`."
             )
             st.stop()
 
@@ -310,7 +305,7 @@ if search_btn:
             label = lst.colonia or lst.title[:35]
             status.markdown(f"*Analyzing {i+1}/{len(raw)}: {label}…*")
             try:
-                lst = _process_listing(lst, client)
+                lst = _process_listing(lst, None)
                 cache.put(lst)
                 listings.append(lst)
             except Exception as e:
